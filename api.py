@@ -1,21 +1,26 @@
 from __future__ import annotations
-from aiohttp import web
-from typing import Any, NamedTuple
-from pathlib import Path
-import json
-import traceback
-import re
-import logging
-import itertools
 
-from comfy import model_detection
+import asyncio
+import hashlib
+import itertools
+import json
+import logging
+import re
+import traceback
+from base64 import b64encode
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, NamedTuple
+
 import comfy.utils
 import folder_paths
 import server
+from aiohttp import web
+from comfy import model_detection
 
-from .translation import available_languages, translate
 from .krita import WorkflowExchange
 from .nodes import image_cache
+from .translation import available_languages, translate
 
 input_block_name = "model.diffusion_model.input_blocks.0.0.weight"
 
@@ -273,6 +278,55 @@ def inspect_models(model_type: str, params: dict[str, str]):
         return web.json_response(dict(error=str(e)), status=500)
 
 
+@lru_cache(maxsize=2048)
+def lora_hash(path: str, mtime_ns: int, size: int):
+    sha = hashlib.sha256()
+    with open(path, "rb") as file:
+        while chunk := file.read(1024 * 1024):
+            sha.update(chunk)
+    return b64encode(sha.digest()).decode()
+
+
+def inspect_loras(params):
+    files = folder_paths.get_filename_list("loras")
+    if filename := params.get("filename"):
+        if filename not in files:
+            raise FileNotFoundError(filename)
+        selected = [filename]
+    else:
+        offset = max(0, int(params.get("offset", "0")))
+        limit = max(1, min(8, int(params.get("limit", "1"))))
+        selected = files[offset : offset + limit]
+    info = {}
+    for filename in selected:
+        path = folder_paths.get_full_path("loras", filename)
+        if path is None:
+            raise FileNotFoundError(filename)
+        stat = Path(path).stat()
+        info[filename] = {"hash": lora_hash(path, stat.st_mtime_ns, stat.st_size)}
+    if "filename" not in params:
+        info["_meta"] = {"offset": offset, "count": len(selected), "total": len(files)}
+    return info
+
+
+_lora_hash_lock = asyncio.Lock()
+
+
+async def lora_info(params):
+    try:
+        # Bound both disk concurrency and response size. Hashing never blocks the server loop.
+        async with _lora_hash_lock:
+            info = await asyncio.to_thread(inspect_loras, dict(params))
+        return web.json_response(info)
+    except FileNotFoundError as e:
+        return web.json_response({"error": f"LoRA not found: {e}"}, status=404)
+    except ValueError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    except Exception as e:
+        logging.getLogger(__name__).exception("Failed to inspect LoRA")
+        return web.json_response({"error": str(e)}, status=500)
+
+
 def has_invalid_folder_name(folder_name: str):
     valid_names = list(folder_paths.folder_names_and_paths.keys())
     if folder_name not in valid_names:
@@ -312,6 +366,8 @@ if _server is not None:
         error = has_invalid_folder_name(folder_name)
         if error is not None:
             return error
+        if folder_name == "loras":
+            return await lora_info(request.rel_url.query)
         return inspect_models(folder_name, request.rel_url.query)
 
     @_server.routes.get("/api/etn/model_info")
