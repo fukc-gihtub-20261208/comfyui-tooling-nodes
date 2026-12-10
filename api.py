@@ -68,6 +68,12 @@ model_names = {
     "Krea2": "krea2",
     "MOSSImage": "moss-image",
     "Flux3": "flux3",
+    "Fibo2": "fibo2",
+    "Boogu": "boogu",
+    "JoyImage": "joyimage",
+    "MiniMaxH3Image": "minimax-h3-image",
+    "Ideogram4": "ideogram-4",
+    "Ideogram46": "ideogram-4.6",
 }
 
 gguf_architectures = {
